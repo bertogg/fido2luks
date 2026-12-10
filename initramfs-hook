@@ -19,3 +19,12 @@ esac
 copy_exec /usr/bin/fido2-assert
 copy_exec /usr/bin/fido2-token
 copy_exec /usr/bin/jq
+
+# Needed to detach fido2-assert from the terminal so that it reads the
+# PIN from stdin (see keyscript.sh). Busybox provides it when the
+# initramfs uses busybox, otherwise util-linux ships it on every system.
+if [ "${BUSYBOX}" = "n" ] || [ -z "${BUSYBOXDIR}" ]; then
+    copy_exec /usr/bin/setsid
+fi
+
+exit 0
