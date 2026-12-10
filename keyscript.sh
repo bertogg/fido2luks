@@ -4,14 +4,44 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 cleanup () {
-    rm -f "$ASSERT_PARAMS" "$LUKS_TOKEN" "$LUKS_TOKEN_LIST"
+    rm -f "$ASSERT_PARAMS" "$ASSERT_ERR" "$LUKS_TOKEN" "$LUKS_TOKEN_LIST"
 }
 
 MAX_RETRIES=3
+ASKPASS=/usr/lib/cryptsetup/askpass
+# Detaching fido2-assert from the controlling terminal makes it read the
+# PIN from stdin instead of prompting on /dev/tty (see ask_fido2_pin).
+SETSID=""
+command -v setsid > /dev/null 2>&1 && SETSID=setsid
 ASSERT_PARAMS=$(mktemp -t params.XXXXXX)
+ASSERT_ERR=$(mktemp -t asserterr.XXXXXX)
 LUKS_TOKEN_LIST=$(mktemp -t tokenlist.XXXXXX)
 LUKS_TOKEN=$(mktemp -t token.XXXXXX)
 trap cleanup INT EXIT
+
+plymouth_available () {
+    command -v plymouth > /dev/null 2>&1 && plymouth --ping > /dev/null 2>&1
+}
+
+# Ask the user for the FIDO2 PIN.
+#
+# We cannot let fido2-assert prompt for it: it reads from /dev/tty,
+# which is hidden behind the Plymouth splash, and Plymouth is the
+# process that receives the keystrokes. Use cryptsetup's askpass
+# instead, which knows how to talk to Plymouth (and falls back to the
+# console), and pass the result to fido2-assert through stdin.
+ask_fido2_pin () {
+    if [ -x "$ASKPASS" ]; then
+        "$ASKPASS" "Enter PIN for $FIDO2_DEV: "
+    else
+        stty -echo 2> /dev/null
+        printf "Enter PIN for %s: " "$FIDO2_DEV" >&2
+        IFS= read -r _pin
+        stty echo 2> /dev/null
+        echo >&2
+        printf "%s\n" "$_pin"
+    fi
+}
 
 try_fido2_unlock () {
     # Get all tokens from the LUKS header with FIDO2 credentials.
@@ -32,12 +62,17 @@ try_fido2_unlock () {
     # Check if the FIDO2 authenticator is inserted
     echo "*** Waiting for a FIDO2 authenticator..." >&2
     for _f in $(seq 5); do
-        FIDO2_AUTHENTICATOR=$(fido2-token -L)
+        FIDO2_AUTHENTICATOR=$(fido2-token -L 2> "$ASSERT_ERR")
         sleep 1
         [ -n "$FIDO2_AUTHENTICATOR" ] && break
     done
 
     if [ -z "$FIDO2_AUTHENTICATOR" ]; then
+        # Show why the device list could not be obtained (e.g. the
+        # binary or the kernel drivers are missing from the initramfs).
+        if [ -s "$ASSERT_ERR" ]; then
+            cat "$ASSERT_ERR" >&2
+        fi
         echo "*** No FIDO2 authenticator found" >&2
         return 1
     fi
@@ -91,19 +126,45 @@ try_fido2_unlock () {
     REQ_PIN=$(jq -r '."fido2-clientPin-required"' "$LUKS_TOKEN")
     REQ_UP=$(jq -r '."fido2-up-required"' "$LUKS_TOKEN")
 
-    if [ "$REQ_PIN" = "true" ]; then
-        stty -echo
-    fi
-
     for _f in $(seq "$MAX_RETRIES"); do
-        SECRET=$(fido2-assert -G -h -t up="$REQ_UP" -t pin="$REQ_PIN" $UV_OPT \
-                              -i "$ASSERT_PARAMS" "$FIDO2_DEV" | tail -n 1)
+        FIDO2_PIN=""
+        if [ "$REQ_PIN" = "true" ] && [ -n "$SETSID" ]; then
+            FIDO2_PIN=$(ask_fido2_pin)
+            # The user cancelled the prompt.
+            [ -n "$FIDO2_PIN" ] || break
+        fi
+
+        if [ "$REQ_UP" = "true" ]; then
+            echo "*** Touch your FIDO2 authenticator" >&2
+            plymouth_available && \
+                plymouth display-message --text="Touch your FIDO2 authenticator" \
+                    > /dev/null 2>&1
+        fi
+
+        if [ -n "$FIDO2_PIN" ]; then
+            SECRET=$(printf "%s\n" "$FIDO2_PIN" | $SETSID fido2-assert \
+                          -G -h -t up="$REQ_UP" -t pin="$REQ_PIN" $UV_OPT \
+                          -i "$ASSERT_PARAMS" "$FIDO2_DEV" 2> "$ASSERT_ERR" \
+                          | tail -n 1)
+        else
+            SECRET=$(fido2-assert -G -h -t up="$REQ_UP" -t pin="$REQ_PIN" \
+                          $UV_OPT -i "$ASSERT_PARAMS" "$FIDO2_DEV" | tail -n 1)
+        fi
+        FIDO2_PIN=""
+
+        if [ "$REQ_UP" = "true" ]; then
+            plymouth_available && \
+                plymouth hide-message --text="Touch your FIDO2 authenticator" \
+                    > /dev/null 2>&1
+        fi
+
+        if [ -z "$SECRET" ] && [ -s "$ASSERT_ERR" ]; then
+            # Drop the prompt that readpassphrase writes to stderr.
+            sed 's/^Enter PIN for [^:]*: //' "$ASSERT_ERR" >&2
+        fi
+
         [ -n "$SECRET" ] || [ "$REQ_PIN" != "true" ] && break
     done
-
-    if [ "$REQ_PIN" = "true" ]; then
-        stty echo
-    fi
 
     if [ -z "$SECRET" ]; then
         echo "*** Error obtaining secret from $FIDO2_DEV" >&2
@@ -121,4 +182,4 @@ if try_fido2_unlock; then
 fi
 
 echo "*** Unlocking $CRYPTTAB_NAME using a regular passphrase" >&2
-/usr/lib/cryptsetup/askpass "Enter passphrase: "
+"$ASKPASS" "Enter passphrase: "

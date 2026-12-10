@@ -15,7 +15,11 @@ Here's how to install `fido2luks` if it's not already available on
 your distro:
 
 - Dependencies: you need `initramfs-tools`, `fido2-tools` and `jq` on
-  your system.
+  your system. You also need `setsid` (provided by `util-linux` or
+  `busybox`) to collect the FIDO2 PIN. If you boot with a graphical
+  (Plymouth) splash, the PIN is requested through it; the original
+  terminal prompt cannot be used because the splash hides it and
+  receives the keystrokes.
 
 - Install `fido2luks` using one of these options:
   - Download a `.deb` package from the GitHub
